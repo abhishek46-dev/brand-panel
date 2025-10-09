@@ -1,6 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 const mongoose = require('mongoose');
+const { listLineSheetImages, getImageUrl, getSignedUrlFor, getObjectFromS3 } = require('./services/s3Service');
 const PORT = 5000;
 const Designer = require('./models/Designer');
 const AssortmentPlan = require('./models/AssortmentPlan');
@@ -11,7 +12,7 @@ const multer = require('multer');
 const xlsx = require('xlsx');
 const upload = multer({ dest: 'uploads/' });
 const http = require('http');
-const socketIo = require('socket.io');
+const socketIo = require('socket.io'); 
 const Techpack = require('./models/Techpack');
 const LineSheet = require('./models/LineSheet');
 const pdfParse = require('pdf-parse');
@@ -22,13 +23,22 @@ const { GridFSBucket } = require('mongodb');
 const Pantone = require('./models/Pantone');
 const PrintStrike = require('./models/PrintStrike');
 const PreProduction = require('./models/PreProduction');
+const TechpackExcel = require('./models/TechpackExcel');
+const { uploadObjectToS3 } = require('./services/s3Service');
 
-mongoose.connect('mongodb+srv://abhishek:brandpanel@cluster0.6yibpsr.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0', {
+require('dotenv').config({ path: path.join(__dirname, '.env') });
+
+
+
+const MONGODB_URI = process.env.MONGODB_URI;
+
+mongoose.connect(MONGODB_URI, {
   useNewUrlParser: true,
   useUnifiedTopology: true,
 })
-.then(() => console.log('MongoDB Atlas connected!'))
-.catch(err => console.error('MongoDB connection error:', err));
+  .then(() => console.log('MongoDB connected'))
+  .catch((err) => console.error('MongoDB connection error:', err));
+
 
 const app = express();
 const server = http.createServer(app);
@@ -117,7 +127,76 @@ io.on('connection', (socket) => {
     }
   });
 
-  // ...same for linesheets
+  // Techpack Excel export route
+app.post('/api/techpack-excel/export', async (req, res) => {
+  try {
+    const { techpackIds, manager } = req.body;
+    if (!Array.isArray(techpackIds) || techpackIds.length === 0) {
+      return res.status(400).json({ error: 'techpackIds array required' });
+    }
+
+    // Fetch techpacks
+    const techpacks = await Techpack.find({ _id: { $in: techpackIds } });
+    if (techpacks.length === 0) {
+      return res.status(404).json({ error: 'No techpacks found for provided ids' });
+    }
+
+    // Prepare Excel data
+    const excelVariants = techpacks.flatMap(tp => {
+      // similar colour expansion as frontend
+      const rasterizedColours = (tp.extractedImages || [])
+        .filter(img => img && img.source === 'rasterized')
+        .flatMap(img => Array.isArray(img.ocr_colours) ? img.ocr_colours : []);
+      const uniqueColours = Array.from(new Set(rasterizedColours.filter(c => !!c)));
+      const coloursToUse = uniqueColours.length > 0 ? uniqueColours.slice(0, 2) : [tp.colour].filter(Boolean);
+      if (coloursToUse.length === 0) return [tp];
+      return coloursToUse.map((col, idx) => ({
+        ...tp.toObject(),
+        colour: col || tp.colour,
+        styleId: `${tp.styleId || ''} ${idx === 0 ? 'A' : 'B'}`.trim(),
+      }));
+    });
+
+    const excelData = excelVariants.map(tp => ({
+      Name: tp.name,
+      Description: tp.description,
+      Category: tp.category || tp.articletype || '',
+      Colour: tp.colour,
+      Fit: tp.fit,
+      'Print Technique': tp.printTechnique,
+      StyleID: tp.styleId || '',
+      Status: tp.status,
+    }));
+
+    const wb = xlsx.utils.book_new();
+    const ws = xlsx.utils.json_to_sheet(excelData);
+    xlsx.utils.book_append_sheet(wb, ws, 'TechPacks');
+    const buffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+
+    const bucket = process.env.AWS_S3_BUCKET_NAME || process.env.S3_BUCKET_NAME;
+    const fileName = `techpack_excel_${Date.now()}.xlsx`;
+    const s3Key = `techpack_excel/${fileName}`;
+
+    console.log('▶ uploading to bucket:', bucket, 'key:', s3Key);
+    await uploadObjectToS3(bucket, s3Key, buffer, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+
+    const record = await TechpackExcel.create({
+      s3Key,
+      fileName,
+      techpackIds,
+      createdBy: req.body.uploader || 'system',
+      manager,
+      bucketName: bucket,
+    });
+
+    res.json({ success: true, record });
+  } catch (err) {
+    console.error('Failed to export techpacks to Excel:', err);
+    res.status(500).json({ error: 'Server error', details: err.message });
+  }
+});
+
+// ...same for linesheets
 });
 
 app.use(cors());
@@ -504,6 +583,29 @@ app.post('/api/best-selling-styles/upload', upload.single('file'), async (req, r
   }
 });
 
+// Get all line sheet images from S3
+app.get('/api/line-sheets/images', async (req, res) => {
+  try {
+    const images = await listLineSheetImages();
+    res.json(images);
+  } catch (error) {
+    console.error('Error fetching line sheet images:', error);
+    res.json({ images: [] });
+  }
+});
+
+// Get a single image URL by key
+app.get('/api/line-sheets/image/:key', async (req, res) => {
+  try {
+    const { key } = req.params;
+    const url = await getImageUrl(decodeURIComponent(key));
+    res.json({ url });
+  } catch (error) {
+    console.error('Error generating image URL:', error);
+    res.status(500).json({ error: 'Failed to generate image URL' });
+  }
+});
+
 // Line Sheet Designers
 app.get('/api/line-sheet-designers', (req, res) => {
   res.json([
@@ -688,6 +790,50 @@ app.put('/api/techpacks/:id/status', async (req, res) => {
   }
 });
 
+// Stream Techpack PDF via API (no presigned URL exposure)
+app.get('/api/techpacks/:id/pdf', async (req, res) => {
+  try {
+    const techpack = await Techpack.findById(req.params.id);
+    if (!techpack) return res.status(404).json({ error: 'Techpack not found' });
+
+    let key = techpack.s3Key;
+    if (!key && techpack.pdfUrl) {
+      try {
+        const urlObj = new URL(techpack.pdfUrl);
+        key = decodeURIComponent(urlObj.pathname.replace(/^\//, ''));
+      } catch (err) {
+        console.warn('Failed to parse pdfUrl to derive S3 key:', err);
+      }
+    }
+    if (!key) return res.status(400).json({ error: 'No S3 key or pdfUrl present for this techpack' });
+
+    let bucket = process.env.AWS_S3_BUCKET_NAME || process.env.S3_BUCKET_NAME;
+    if (!bucket && techpack.pdfUrl) {
+      const hostParts = new URL(techpack.pdfUrl).hostname.split('.');
+      bucket = hostParts[0];
+    }
+
+    const s3Object = await getObjectFromS3(bucket, key);
+
+    if (s3Object.ContentType) {
+      res.setHeader('Content-Type', s3Object.ContentType);
+    } else {
+      res.setHeader('Content-Type', 'application/pdf');
+    }
+    if (s3Object.ContentLength) {
+      res.setHeader('Content-Length', s3Object.ContentLength);
+    }
+    if (s3Object.ETag) {
+      res.setHeader('ETag', s3Object.ETag);
+    }
+
+    s3Object.Body.pipe(res);
+  } catch (err) {
+    console.error('Error streaming Techpack PDF:', err);
+    res.status(500).json({ error: 'Failed to stream PDF' });
+  }
+});
+
 // Serve static files from uploads directory
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
@@ -695,7 +841,7 @@ app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 app.get('/api/tech--packs', async (req, res) => {
   try {
     const techpacks = await Techpack.find({}, {
-      pdfPath: 1, pdfOriginalName: 1, name: 1, description: 1, articletype: 1, colour: 1, fit: 1, gender: 1, printtechnique: 1, status: 1, brandManager: 1, styleId: 1, timestamp: 1, previewUrl: 1, totalPages: 1
+      pdfPath: 1, pdfOriginalName: 1, name: 1, description: 1, articletype: 1, colour: 1, fit: 1, gender: 1, printtechnique: 1, status: 1, brandManager: 1, styleId: 1, timestamp: 1, previewUrl: 1, totalPages: 1, s3Key: 1
     });
     const result = techpacks.map(tp => ({
       ...tp._doc,
@@ -740,9 +886,158 @@ app.get('/api/line-sheets/:id', async (req, res) => {
   }
 });
 
-// Get Line Sheet PDF (deprecated)
+// Stream Line Sheet PDF via API (no presigned URL exposure)
 app.get('/api/line-sheets/:id/pdf', async (req, res) => {
-  res.status(410).send('PDFs are no longer stored on disk. Please contact support if you need access.');
+  try {
+    const lineSheet = await LineSheet.findById(req.params.id);
+    if (!lineSheet) return res.status(404).json({ error: 'Line sheet not found' });
+
+    let key = lineSheet.s3Key;
+    if (!key && lineSheet.pdfUrl) {
+      try {
+        const urlObj = new URL(lineSheet.pdfUrl);
+        key = decodeURIComponent(urlObj.pathname.replace(/^\//, ''));
+      } catch (err) {
+        console.warn('Failed to parse pdfUrl to derive S3 key:', err);
+      }
+    }
+
+    if (!key) return res.status(400).json({ error: 'No S3 key or pdfUrl present for this line sheet' });
+
+    let bucket = process.env.AWS_S3_BUCKET_NAME || process.env.S3_BUCKET_NAME;
+    if (!bucket && lineSheet.pdfUrl) {
+      const hostParts = new URL(lineSheet.pdfUrl).hostname.split('.');
+      bucket = hostParts[0];
+    }
+
+    const s3Object = await getObjectFromS3(bucket, key);
+
+    res.setHeader('Content-Type', s3Object.ContentType || 'application/pdf');
+    if (s3Object.ContentLength) {
+      res.setHeader('Content-Length', s3Object.ContentLength);
+    }
+    if (s3Object.ETag) {
+      res.setHeader('ETag', s3Object.ETag);
+    }
+
+    s3Object.Body.pipe(res);
+  } catch (err) {
+    console.error('Error streaming Line Sheet PDF:', err);
+    res.status(500).json({ error: 'Failed to stream PDF' });
+  }
+});
+
+// Get Line Sheet Images with presigned URLs (like TechPacks)
+app.get('/api/line-sheets/:id/images', async (req, res) => {
+  try {
+    console.log('🔍 Fetching images for line sheet ID:', req.params.id);
+    
+    const lineSheet = await LineSheet.findById(req.params.id);
+    if (!lineSheet) {
+      console.log('❌ Line sheet not found with ID:', req.params.id);
+      return res.status(404).json({ error: 'Line sheet not found' });
+    }
+
+    console.log('✅ Line sheet found:', {
+      id: lineSheet._id,
+      name: lineSheet.name,
+      extractedImagesCount: lineSheet.extractedImages ? lineSheet.extractedImages.length : 0,
+      extractedImages: lineSheet.extractedImages
+    });
+
+    // First, check if extractedImages are already stored in the line sheet document
+    if (lineSheet.extractedImages && lineSheet.extractedImages.length > 0) {
+      console.log('📸 Found extractedImages, generating presigned URLs...');
+      
+      // Generate fresh presigned URLs for each image using the key field
+      const imagesWithPresignedUrls = await Promise.all(
+        lineSheet.extractedImages.map(async (img, index) => {
+          console.log(`🖼️ Processing image ${index + 1}:`, img);
+          
+          if (typeof img === 'string') {
+            console.log(`📝 Image ${index + 1} is already a string URL:`, img);
+            return img; // If it's already a URL string, return as is
+          }
+          
+          if (img.key) {
+            console.log(`🔑 Image ${index + 1} has key:`, img.key);
+            try {
+              // Determine bucket from environment or derive from existing URL
+              let bucket = process.env.AWS_S3_BUCKET_NAME || process.env.S3_BUCKET_NAME;
+              console.log(`🪣 Using bucket from env:`, bucket);
+              
+              if (!bucket && img.url) {
+                try {
+                  const urlObj = new URL(img.url);
+                  const hostParts = urlObj.hostname.split('.');
+                  bucket = hostParts[0];
+                  console.log(`🪣 Derived bucket from URL:`, bucket);
+                } catch (err) {
+                  console.warn('Failed to parse URL to derive bucket:', err);
+                }
+              }
+              
+              if (bucket) {
+                // Generate fresh presigned URL
+                console.log(`🔐 Generating presigned URL for bucket: ${bucket}, key: ${img.key}`);
+                const presignedUrl = await getSignedUrlFor(bucket, img.key);
+                console.log(`✅ Generated presigned URL:`, presignedUrl);
+                return {
+                  ...img,
+                  url: presignedUrl,
+                  presigned: true
+                };
+              } else {
+                console.warn('No bucket found for image:', img.key);
+                return img; // Return original if we can't generate presigned URL
+              }
+            } catch (err) {
+              console.error('Error generating presigned URL for image:', img.key, err);
+              return img; // Return original if presigned URL generation fails
+            }
+          } else {
+            console.log(`⚠️ Image ${index + 1} has no key field:`, img);
+          }
+          
+          return img; // Return original if no key
+        })
+      );
+      
+      // Extract just the URLs for the response
+      const imageUrls = imagesWithPresignedUrls
+        .map(img => (typeof img === 'string' ? img : img.url))
+        .filter(Boolean);
+      
+      console.log('🎯 Final image URLs:', imageUrls);
+      return res.json({ images: imageUrls });
+    }
+
+    // If no extractedImages, check the old images field for backward compatibility
+    if (lineSheet.images && lineSheet.images.length > 0) {
+      console.log('📸 Using old images field for backward compatibility:', lineSheet.images);
+      return res.json({ images: lineSheet.images });
+    }
+
+    console.log('🔍 No extractedImages found, trying to list from S3...');
+    
+    // If no images in document, try to get from S3
+    const images = await listLineSheetImages(`linesheets/${req.params.id}/`);
+    console.log('📋 S3 listing result:', images);
+    
+    // Update the line sheet with the found images (for backward compatibility)
+    if (images.length > 0) {
+      lineSheet.images = images.map(img => img.url);
+      await lineSheet.save();
+      console.log('💾 Updated line sheet with S3 images');
+    }
+
+    const finalImages = lineSheet.images || [];
+    console.log('🎯 Final response (fallback):', finalImages);
+    res.json({ images: finalImages });
+  } catch (error) {
+    console.error('❌ Error fetching line sheet images:', error);
+    res.json({ images: [] });
+  }
 });
 
 // Add a comment to a line sheet (REST API)
@@ -819,7 +1114,7 @@ app.post('/api/line--sheets/upload', upload.single('file'), async (req, res) => 
 app.get('/api/line--sheets', async (req, res) => {
   try {
     const linesheets = await LineSheet.find({}, {
-      pdfPath: 1, pdfOriginalName: 1, name: 1, description: 1, articletype: 1, gender: 1, status: 1, brandManager: 1, timestamp: 1, previewUrl: 1, totalPages: 1, id: 1, season: 1, addedDate: 1, rowImages: 1 // <-- add rowImages
+      pdfPath: 1, pdfOriginalName: 1, name: 1, description: 1, articletype: 1, gender: 1, status: 1, brandManager: 1, timestamp: 1, previewUrl: 1, totalPages: 1, id: 1, season: 1, addedDate: 1, images: 1, extractedImages: 1
     });
     const result = linesheets.map(ls => ({
       ...ls._doc,
@@ -1038,58 +1333,81 @@ app.get('/api/file/:fileId', async (req, res) => {
 app.get('/api/pantones', async (req, res) => {
   try {
     const pantones = await Pantone.find();
-    res.json(pantones);
+    // Do not expose direct S3 URLs; return safe metadata
+    const safe = pantones.map(p => ({
+      _id: p._id,
+      season: p.season,
+      pantoneNumber: p.pantoneNumber,
+      manager: p.manager,
+      selectedTechpack: p.selectedTechpack,
+      status: p.status,
+      file: p.file ? {
+        name: p.file.name,
+        size: p.file.size,
+        type: p.file.type
+      } : undefined,
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt
+    }));
+    res.json(safe);
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch pantones' });
   }
 });
 
-// Get all pantones for a sourcing manager
-app.get('/api/pantones/manager/:manager', async (req, res) => {
-  try {
-    const pantones = await Pantone.find({ manager: req.params.manager });
-    res.json(pantones);
-  } catch (err) {
-    res.status(500).json({ error: 'Failed to fetch pantones for manager' });
-  }
-});
-
-// Get single pantone by id
-app.get('/api/pantones/:id', async (req, res) => {
-  try {
-    const pantone = await Pantone.findById(req.params.id);
-    if (!pantone) return res.status(404).json({ error: 'Not found' });
-    res.json(pantone);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Serve pantone image (lab dip)
+// Stream pantone image from S3 or legacy storage
 app.get('/api/pantones/:id/image', async (req, res) => {
   try {
     const pantone = await Pantone.findById(req.params.id);
-    console.log('Pantone:', pantone ? pantone._id : 'not found', 'Image length:', pantone && pantone.image ? pantone.image.length : 'none');
-    if (!pantone || !pantone.image) return res.status(404).send('Image not found');
-    // If image is a data URL
-    if (pantone.image.startsWith('data:image')) {
+    if (!pantone) return res.status(404).send('Image not found');
+
+    // Prefer S3
+    let key = (pantone.file && pantone.file.key) || pantone.s3Key;
+    // Derive key from legacy URL if needed
+    if (!key && pantone.file && pantone.file.url) {
+      try {
+        const u = new URL(pantone.file.url);
+        key = decodeURIComponent(u.pathname.replace(/^\//, ''));
+      } catch (e) {}
+    }
+    let bucket = (pantone.file && pantone.file.bucket) || process.env.AWS_S3_BUCKET_NAME || process.env.S3_BUCKET_NAME;
+    if (key && bucket) {
+      try {
+        console.log('Pantone S3 fetch', { id: pantone._id.toString(), bucket, key });
+        const s3Object = await getObjectFromS3(bucket, key);
+        let contentType = s3Object.ContentType || pantone.file?.type;
+        if (!contentType) {
+          if (key.toLowerCase().endsWith('.png')) contentType = 'image/png';
+          else if (key.toLowerCase().endsWith('.webp')) contentType = 'image/webp';
+          else contentType = 'image/jpeg';
+        }
+        res.setHeader('Content-Type', contentType);
+        if (s3Object.ContentLength) res.setHeader('Content-Length', s3Object.ContentLength);
+        return s3Object.Body.pipe(res);
+      } catch (err) {
+        console.error('Pantone S3 stream error:', err);
+        // fall through to legacy handling
+      }
+    }
+
+    // Legacy paths/base64
+    if (pantone.image && pantone.image.startsWith('data:image')) {
       const base64Data = pantone.image.split(',')[1];
       const mime = pantone.image.split(';')[0].split(':')[1];
       res.setHeader('Content-Type', mime);
       return res.end(Buffer.from(base64Data, 'base64'));
     }
-    // If image is a raw base64 string (no data URL prefix)
-    if (/^[A-Za-z0-9+/=]+$/.test(pantone.image.substring(0, 100))) {
-      // Auto-detect JPEG or PNG
+    if (pantone.image && /^[A-Za-z0-9+/=]+$/.test(pantone.image.substring(0, 100))) {
       let mime = 'image/jpeg';
       if (pantone.image.startsWith('iVBOR')) mime = 'image/png';
       res.setHeader('Content-Type', mime);
       return res.end(Buffer.from(pantone.image, 'base64'));
     }
-    // If image is a file path, serve from uploads
-    const imagePath = path.join(__dirname, 'uploads', pantone.image);
-    if (fs.existsSync(imagePath)) {
-      return res.sendFile(imagePath);
+    if (pantone.image) {
+      const imagePath = path.join(__dirname, 'uploads', pantone.image);
+      if (fs.existsSync(imagePath)) {
+        return res.sendFile(imagePath);
+      }
     }
     res.status(404).send('Image not found');
   } catch (err) {
@@ -1100,48 +1418,103 @@ app.get('/api/pantones/:id/image', async (req, res) => {
 // PrintStrike endpoints
 app.get('/api/printstrikes', async (req, res) => {
   try {
-    const printstrikes = await PrintStrike.find();
-    res.json(printstrikes);
+    const items = await PrintStrike.find();
+    const safe = items.map(p => ({
+      _id: p._id,
+      season: p.season,
+      sampleNumber: p.sampleNumber,
+      manager: p.manager,
+      selectedTechpack: p.selectedTechpack,
+      status: p.status,
+      file: p.file ? { name: p.file.name, size: p.file.size, type: p.file.type } : undefined,
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt
+    }));
+    res.json(safe);
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch print strikes' });
   }
 });
 app.get('/api/printstrikes/manager/:manager', async (req, res) => {
   try {
-    const printstrikes = await PrintStrike.find({ manager: req.params.manager });
-    res.json(printstrikes);
+    const items = await PrintStrike.find({ manager: req.params.manager });
+    const safe = items.map(p => ({
+      _id: p._id,
+      season: p.season,
+      sampleNumber: p.sampleNumber,
+      manager: p.manager,
+      selectedTechpack: p.selectedTechpack,
+      status: p.status,
+      file: p.file ? { name: p.file.name, size: p.file.size, type: p.file.type } : undefined,
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt
+    }));
+    res.json(safe);
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch print strikes for manager' });
   }
 });
 app.get('/api/printstrikes/:id', async (req, res) => {
   try {
-    const printstrike = await PrintStrike.findById(req.params.id);
-    if (!printstrike) return res.status(404).json({ error: 'Not found' });
-    res.json(printstrike);
+    const p = await PrintStrike.findById(req.params.id);
+    if (!p) return res.status(404).json({ error: 'Not found' });
+    const safe = {
+      _id: p._id,
+      season: p.season,
+      sampleNumber: p.sampleNumber,
+      manager: p.manager,
+      selectedTechpack: p.selectedTechpack,
+      status: p.status,
+      file: p.file ? { name: p.file.name, size: p.file.size, type: p.file.type } : undefined,
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt
+    };
+    res.json(safe);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 app.get('/api/printstrikes/:id/image', async (req, res) => {
   try {
-    const printstrike = await PrintStrike.findById(req.params.id);
-    if (!printstrike || !printstrike.image) return res.status(404).send('Image not found');
-    if (printstrike.image.startsWith('data:image')) {
-      const base64Data = printstrike.image.split(',')[1];
-      const mime = printstrike.image.split(';')[0].split(':')[1];
+    const item = await PrintStrike.findById(req.params.id);
+    if (!item) return res.status(404).send('Image not found');
+
+    let key = (item.file && item.file.key) || item.s3Key;
+    if (!key && item.file && item.file.url) {
+      try { const u = new URL(item.file.url); key = decodeURIComponent(u.pathname.replace(/^\//, '')); } catch {}
+    }
+    let bucket = (item.file && item.file.bucket) || process.env.AWS_S3_BUCKET_NAME || process.env.S3_BUCKET_NAME;
+    if (key && bucket) {
+      try {
+        const s3Object = await getObjectFromS3(bucket, key);
+        let contentType = s3Object.ContentType || item.file?.type;
+        if (!contentType) {
+          const lk = key.toLowerCase();
+          if (lk.endsWith('.png')) contentType = 'image/png';
+          else if (lk.endsWith('.webp')) contentType = 'image/webp';
+          else contentType = 'image/jpeg';
+        }
+        res.setHeader('Content-Type', contentType);
+        if (s3Object.ContentLength) res.setHeader('Content-Length', s3Object.ContentLength);
+        return s3Object.Body.pipe(res);
+      } catch (e) { console.error('PrintStrike S3 stream error:', e); }
+    }
+
+    if (item.image && item.image.startsWith('data:image')) {
+      const base64Data = item.image.split(',')[1];
+      const mime = item.image.split(';')[0].split(':')[1];
       res.setHeader('Content-Type', mime);
       return res.end(Buffer.from(base64Data, 'base64'));
     }
-    if (/^[A-Za-z0-9+/=]+$/.test(printstrike.image.substring(0, 100))) {
+    if (item.image && /^[A-Za-z0-9+/=]+$/.test(item.image.substring(0, 100))) {
       let mime = 'image/jpeg';
-      if (printstrike.image.startsWith('iVBOR')) mime = 'image/png';
+      if (item.image.startsWith('iVBOR')) mime = 'image/png';
       res.setHeader('Content-Type', mime);
-      return res.end(Buffer.from(printstrike.image, 'base64'));
+      return res.end(Buffer.from(item.image, 'base64'));
     }
-    const imagePath = path.join(__dirname, 'uploads', printstrike.image);
-    if (fs.existsSync(imagePath)) {
-      return res.sendFile(imagePath);
+    if (item.image) {
+      const imagePath = path.join(__dirname, 'uploads', item.image);
+      if (fs.existsSync(imagePath)) return res.sendFile(imagePath);
     }
     res.status(404).send('Image not found');
   } catch (err) {
@@ -1151,48 +1524,103 @@ app.get('/api/printstrikes/:id/image', async (req, res) => {
 // PreProduction endpoints
 app.get('/api/preproductions', async (req, res) => {
   try {
-    const preproductions = await PreProduction.find();
-    res.json(preproductions);
+    const items = await PreProduction.find();
+    const safe = items.map(p => ({
+      _id: p._id,
+      season: p.season,
+      sampleNumber: p.sampleNumber,
+      manager: p.manager,
+      selectedTechpack: p.selectedTechpack,
+      status: p.status,
+      file: p.file ? { name: p.file.name, size: p.file.size, type: p.file.type } : undefined,
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt
+    }));
+    res.json(safe);
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch preproductions' });
   }
 });
 app.get('/api/preproductions/manager/:manager', async (req, res) => {
   try {
-    const preproductions = await PreProduction.find({ manager: req.params.manager });
-    res.json(preproductions);
+    const items = await PreProduction.find({ manager: req.params.manager });
+    const safe = items.map(p => ({
+      _id: p._id,
+      season: p.season,
+      sampleNumber: p.sampleNumber,
+      manager: p.manager,
+      selectedTechpack: p.selectedTechpack,
+      status: p.status,
+      file: p.file ? { name: p.file.name, size: p.file.size, type: p.file.type } : undefined,
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt
+    }));
+    res.json(safe);
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch preproductions for manager' });
   }
 });
 app.get('/api/preproductions/:id', async (req, res) => {
   try {
-    const preproduction = await PreProduction.findById(req.params.id);
-    if (!preproduction) return res.status(404).json({ error: 'Not found' });
-    res.json(preproduction);
+    const p = await PreProduction.findById(req.params.id);
+    if (!p) return res.status(404).json({ error: 'Not found' });
+    const safe = {
+      _id: p._id,
+      season: p.season,
+      sampleNumber: p.sampleNumber,
+      manager: p.manager,
+      selectedTechpack: p.selectedTechpack,
+      status: p.status,
+      file: p.file ? { name: p.file.name, size: p.file.size, type: p.file.type } : undefined,
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt
+    };
+    res.json(safe);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 app.get('/api/preproductions/:id/image', async (req, res) => {
   try {
-    const preproduction = await PreProduction.findById(req.params.id);
-    if (!preproduction || !preproduction.image) return res.status(404).send('Image not found');
-    if (preproduction.image.startsWith('data:image')) {
-      const base64Data = preproduction.image.split(',')[1];
-      const mime = preproduction.image.split(';')[0].split(':')[1];
+    const item = await PreProduction.findById(req.params.id);
+    if (!item) return res.status(404).send('Image not found');
+
+    let key = (item.file && item.file.key) || item.s3Key;
+    if (!key && item.file && item.file.url) {
+      try { const u = new URL(item.file.url); key = decodeURIComponent(u.pathname.replace(/^\//, '')); } catch {}
+    }
+    let bucket = (item.file && item.file.bucket) || process.env.AWS_S3_BUCKET_NAME || process.env.S3_BUCKET_NAME;
+    if (key && bucket) {
+      try {
+        const s3Object = await getObjectFromS3(bucket, key);
+        let contentType = s3Object.ContentType || item.file?.type;
+        if (!contentType) {
+          const lk = key.toLowerCase();
+          if (lk.endsWith('.png')) contentType = 'image/png';
+          else if (lk.endsWith('.webp')) contentType = 'image/webp';
+          else contentType = 'image/jpeg';
+        }
+        res.setHeader('Content-Type', contentType);
+        if (s3Object.ContentLength) res.setHeader('Content-Length', s3Object.ContentLength);
+        return s3Object.Body.pipe(res);
+      } catch (e) { console.error('PreProduction S3 stream error:', e); }
+    }
+
+    if (item.image && item.image.startsWith('data:image')) {
+      const base64Data = item.image.split(',')[1];
+      const mime = item.image.split(';')[0].split(':')[1];
       res.setHeader('Content-Type', mime);
       return res.end(Buffer.from(base64Data, 'base64'));
     }
-    if (/^[A-Za-z0-9+/=]+$/.test(preproduction.image.substring(0, 100))) {
+    if (item.image && /^[A-Za-z0-9+/=]+$/.test(item.image.substring(0, 100))) {
       let mime = 'image/jpeg';
-      if (preproduction.image.startsWith('iVBOR')) mime = 'image/png';
+      if (item.image.startsWith('iVBOR')) mime = 'image/png';
       res.setHeader('Content-Type', mime);
-      return res.end(Buffer.from(preproduction.image, 'base64'));
+      return res.end(Buffer.from(item.image, 'base64'));
     }
-    const imagePath = path.join(__dirname, 'uploads', preproduction.image);
-    if (fs.existsSync(imagePath)) {
-      return res.sendFile(imagePath);
+    if (item.image) {
+      const imagePath = path.join(__dirname, 'uploads', item.image);
+      if (fs.existsSync(imagePath)) return res.sendFile(imagePath);
     }
     res.status(404).send('Image not found');
   } catch (err) {
